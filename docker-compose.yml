@@ -1,0 +1,221 @@
+version: "3.8"
+
+x-kafka-common: &kafka-common
+  image: confluentinc/cp-kafka:7.4.0
+  restart: unless-stopped
+
+x-flink-common: &flink-common
+  build:
+    context: ./flink-job
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  environment:
+    KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+    KAFKA_USER_EVENTS_TOPIC: ${KAFKA_USER_EVENTS_TOPIC:-user-events}
+    KAFKA_CONTENT_METADATA_TOPIC: ${KAFKA_CONTENT_METADATA_TOPIC:-content-metadata}
+    KAFKA_FEATURE_STORE_TOPIC: ${KAFKA_FEATURE_STORE_TOPIC:-feature-store}
+    KAFKA_METRICS_TOPIC: ${KAFKA_METRICS_TOPIC:-pipeline-metrics}
+    FLINK_JOBMANAGER_HOST: flink-jobmanager
+    FLINK_JOBMANAGER_PORT: "8081"
+    FLINK_PROPERTIES: |
+      jobmanager.rpc.address: flink-jobmanager
+      taskmanager.numberOfTaskSlots: 4
+      parallelism.default: 1
+      state.backend: filesystem
+      state.checkpoints.dir: file:///tmp/flink-checkpoints
+      execution.checkpointing.interval: 10000
+      table.local-time-zone: UTC
+      pipeline.auto-watermark-interval: 1000
+
+services:
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    container_name: ml-zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOO_LOG_LEVEL: "WARN"
+    ports:
+      - "2181:2181"
+    volumes:
+      - zookeeper-data:/bitnami/zookeeper
+    healthcheck:
+      test: ["CMD-SHELL", "cub zk-ready localhost:2181 5"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  kafka:
+    <<: *kafka-common
+    container_name: ml-kafka
+
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: "24"
+      KAFKA_LOG_SEGMENT_BYTES: "67108864"
+      KAFKA_NUM_PARTITIONS: "3"
+    volumes:
+      - kafka-data:/bitnami/kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list 2>/dev/null | head -1; exit 0"]
+      interval: 10s
+      timeout: 15s
+      retries: 15
+      start_period: 60s
+
+  kafka-setup:
+    <<: *kafka-common
+    container_name: ml-kafka-setup
+    environment:
+      ALLOW_PLAINTEXT_LISTENER: "yes"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command: |
+      bash -c "
+        set -e
+        kafka-topics --create --if-not-exists --bootstrap-server kafka:9092 --topic user-events --partitions 3 --replication-factor 1
+
+        kafka-topics --create --if-not-exists --bootstrap-server kafka:9092 --topic content-metadata --partitions 1 --replication-factor 1 --config cleanup.policy=compact --config min.cleanable.dirty.ratio=0.01 --config segment.ms=100 --config delete.retention.ms=100
+
+        kafka-topics --create --if-not-exists --bootstrap-server kafka:9092 --topic feature-store --partitions 3 --replication-factor 1 --config cleanup.policy=compact --config min.cleanable.dirty.ratio=0.01 --config segment.ms=100 --config delete.retention.ms=100
+
+        kafka-topics --create --if-not-exists --bootstrap-server kafka:9092 --topic pipeline-metrics --partitions 1 --replication-factor 1 --config retention.ms=3600000
+
+        kafka-topics --bootstrap-server kafka:9092 --list
+        sleep infinity
+      "
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - >
+          kafka-topics --bootstrap-server kafka:9092 --list 2>/dev/null |
+          grep -q 'feature-store'
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+  flink-jobmanager:
+    <<: *flink-common
+    container_name: ml-flink-jobmanager
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/overview || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 60s
+
+  flink-taskmanager:
+    <<: *flink-common
+    container_name: ml-flink-taskmanager
+    command: taskmanager
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://flink-jobmanager:8081/taskmanagers | grep -q 'taskmanagers' || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 60s
+
+  flink-job-submitter:
+    <<: *flink-common
+    container_name: ml-flink-job-submitter
+    restart: "no"
+    entrypoint: ["/opt/flink/job/entrypoint.sh"]
+    depends_on:
+      flink-taskmanager:
+        condition: service_healthy
+      kafka-setup:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - >
+          curl -sf http://flink-jobmanager:8081/jobs |
+          python3 -c "import sys,json; d=json.load(sys.stdin); jobs=d.get('jobs',[]); exit(0 if any(j.get('status')=='RUNNING' for j in jobs) else 1)"
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 120s
+
+  producer:
+    build:
+      context: ./producer
+      dockerfile: Dockerfile
+    container_name: ml-producer
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_USER_EVENTS_TOPIC: ${KAFKA_USER_EVENTS_TOPIC:-user-events}
+      KAFKA_CONTENT_METADATA_TOPIC: ${KAFKA_CONTENT_METADATA_TOPIC:-content-metadata}
+      KAFKA_FEATURE_STORE_TOPIC: ${KAFKA_FEATURE_STORE_TOPIC:-feature-store}
+      KAFKA_METRICS_TOPIC: ${KAFKA_METRICS_TOPIC:-pipeline-metrics}
+      PRODUCER_LATE_EVENT_PCT: ${PRODUCER_LATE_EVENT_PCT:-0.06}
+      PRODUCER_TIME_ACCELERATION: ${PRODUCER_TIME_ACCELERATION:-60}
+      PRODUCER_EVENTS_PER_SECOND: ${PRODUCER_EVENTS_PER_SECOND:-5}
+      PRODUCER_LATE_OFFSET_MIN_SEC: ${PRODUCER_LATE_OFFSET_MIN_SEC:-35}
+      PRODUCER_LATE_OFFSET_MAX_SEC: ${PRODUCER_LATE_OFFSET_MAX_SEC:-90}
+    depends_on:
+      kafka-setup:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - "CMD"
+        - "python3"
+        - "-c"
+        - "import os,time; f='/tmp/producer_healthy'; exit(0 if os.path.exists(f) and time.time()-os.path.getmtime(f)<30 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: ml-dashboard
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_FEATURE_STORE_TOPIC: ${KAFKA_FEATURE_STORE_TOPIC:-feature-store}
+      FLINK_JOBMANAGER_HOST: flink-jobmanager
+      FLINK_JOBMANAGER_PORT: "8081"
+    ports:
+      - "${DASHBOARD_PORT:-8080}:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+volumes:
+  zookeeper-data:
+    driver: local
+  kafka-data:
+    driver: local

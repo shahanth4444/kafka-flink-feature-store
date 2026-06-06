@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ML Feature Pipeline — Real-Time Observability</title>
+  <meta name="description" content="Real-time observability dashboard for the Apache Kafka and Apache Flink ML feature engineering pipeline. Monitor feature freshness, late events, and watermark lag." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    /* ── Reset & tokens ───────────────────────────────────────────────────── */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg-deep:      #07071a;
+      --bg-card:      rgba(255,255,255,0.04);
+      --bg-card-hov:  rgba(255,255,255,0.07);
+      --border:       rgba(255,255,255,0.08);
+      --border-hov:   rgba(255,255,255,0.16);
+      --accent:       #6366f1;
+      --accent-glow:  rgba(99,102,241,0.35);
+      --accent-dim:   rgba(99,102,241,0.15);
+      --emerald:      #10b981;
+      --amber:        #f59e0b;
+      --rose:         #f43f5e;
+      --sky:          #38bdf8;
+      --text-1:       #f1f5f9;
+      --text-2:       #94a3b8;
+      --text-3:       #64748b;
+      --mono:         'JetBrains Mono', monospace;
+      --sans:         'Inter', system-ui, sans-serif;
+      --radius:       12px;
+      --radius-sm:    8px;
+      --shadow:       0 4px 32px rgba(0,0,0,0.5);
+    }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      background: var(--bg-deep);
+      color: var(--text-1);
+      font-family: var(--sans);
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    /* Animated background grid */
+    body::before {
+      content: '';
+      position: fixed;
+      inset: 0;
+      background:
+        linear-gradient(rgba(99,102,241,0.03) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(99,102,241,0.03) 1px, transparent 1px);
+      background-size: 40px 40px;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    /* ── Utilities ─────────────────────────────────────────────────────────── */
+    .glass {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      box-shadow: var(--shadow);
+      transition: border-color 0.2s, background 0.2s;
+    }
+    .glass:hover { border-color: var(--border-hov); background: var(--bg-card-hov); }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 10px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; letter-spacing: 0.5px;
+    }
+    .badge-green  { background: rgba(16,185,129,0.15); color: var(--emerald); border: 1px solid rgba(16,185,129,0.3); }
+    .badge-amber  { background: rgba(245,158,11,0.15); color: var(--amber);   border: 1px solid rgba(245,158,11,0.3); }
+    .badge-rose   { background: rgba(244,63,94,0.15);  color: var(--rose);    border: 1px solid rgba(244,63,94,0.3); }
+    .badge-sky    { background: rgba(56,189,248,0.15); color: var(--sky);     border: 1px solid rgba(56,189,248,0.3); }
+    .badge-accent { background: var(--accent-dim);     color: #a5b4fc;        border: 1px solid rgba(99,102,241,0.3); }
+
+    .pulse-dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 0 0 rgba(16,185,129,0.5);
+      animation: pulse 2s infinite;
+    }
+    .pulse-dot.dead { background: var(--rose); box-shadow: none; animation: none; }
+
+    @keyframes pulse {
+      0%   { box-shadow: 0 0 0 0 rgba(16,185,129,0.5); }
+      70%  { box-shadow: 0 0 0 8px rgba(16,185,129,0); }
+      100% { box-shadow: 0 0 0 0 rgba(16,185,129,0); }
+    }
+
+    @keyframes slide-in {
+      from { opacity: 0; transform: translateX(16px); }
+      to   { opacity: 1; transform: translateX(0); }
+    }
+
+    @keyframes flash {
+      0%, 100% { background: var(--bg-card); }
+      50%       { background: var(--accent-dim); }
+    }
+
+    @keyframes count-up {
+      from { opacity: 0; transform: translateY(-6px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+
+    /* ── Layout ────────────────────────────────────────────────────────────── */
+    .page { position: relative; z-index: 1; max-width: 1440px; margin: 0 auto; padding: 0 24px 40px; }
+
+    /* ── Header ────────────────────────────────────────────────────────────── */
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 20px 0 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }
+    .header-left { display: flex; align-items: center; gap: 14px; }
+    .logo-icon {
+      width: 40px; height: 40px; border-radius: 10px;
+      background: linear-gradient(135deg, #6366f1, #8b5cf6);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 20px; box-shadow: 0 0 20px var(--accent-glow);
+    }
+    h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.3px; }
+    h1 span { color: var(--text-2); font-weight: 400; }
+    .header-right { display: flex; align-items: center; gap: 12px; }
+    #conn-status { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+
+    /* ── Metric cards strip ─────────────────────────────────────────────────── */
+    .metrics-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+    @media(max-width:900px) { .metrics-strip { grid-template-columns: repeat(2,1fr); } }
+
+    .metric-card { padding: 18px 20px; }
+    .metric-label { font-size: 11px; font-weight: 600; letter-spacing: 0.8px; text-transform: uppercase; color: var(--text-3); margin-bottom: 8px; }
+    .metric-value {
+      font-size: 32px; font-weight: 700; font-family: var(--mono);
+      line-height: 1; color: var(--text-1);
+      transition: color 0.3s;
+    }
+    .metric-value.highlight { color: var(--accent); animation: count-up 0.3s ease; }
+    .metric-value.warn      { color: var(--amber); }
+    .metric-value.danger    { color: var(--rose); }
+    .metric-sub { font-size: 12px; color: var(--text-3); margin-top: 6px; }
+
+    /* ── Main grid ─────────────────────────────────────────────────────────── */
+    .main-grid {
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    @media(max-width:1024px) { .main-grid { grid-template-columns: 1fr; } }
+
+    /* ── Left column ───────────────────────────────────────────────────────── */
+    .left-col { display: flex; flex-direction: column; gap: 20px; }
+
+    /* Entity viewer */
+    .card-header {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 16px;
+    }
+    .card-title { font-size: 14px; font-weight: 600; color: var(--text-1); display: flex; align-items: center; gap: 8px; }
+    .card-title svg { opacity: 0.6; }
+
+    .search-row { display: flex; gap: 10px; margin-bottom: 16px; }
+    #entity-input {
+      flex: 1;
+      background: rgba(255,255,255,0.05);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      color: var(--text-1);
+      font-family: var(--mono);
+      font-size: 13px;
+      padding: 9px 12px;
+      outline: none;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+    #entity-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+    #entity-input::placeholder { color: var(--text-3); }
+
+    .btn {
+      padding: 9px 18px;
+      background: linear-gradient(135deg, #6366f1, #7c3aed);
+      border: none; border-radius: var(--radius-sm);
+      color: #fff; font-size: 13px; font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.2s, transform 0.1s, box-shadow 0.2s;
+      box-shadow: 0 0 12px var(--accent-glow);
+    }
+    .btn:hover { opacity: 0.9; box-shadow: 0 0 20px var(--accent-glow); }
+    .btn:active { transform: scale(0.97); }
+
+    .feature-table { width: 100%; border-collapse: collapse; }
+    .feature-table th {
+      text-align: left; font-size: 11px; font-weight: 600;
+      letter-spacing: 0.6px; text-transform: uppercase;
+      color: var(--text-3); padding: 0 0 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .feature-table td {
+      padding: 10px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.04);
+      font-size: 13px; vertical-align: middle;
+    }
+    .feature-table tr:last-child td { border-bottom: none; }
+    .feature-name { font-family: var(--mono); color: #a5b4fc; font-size: 12px; }
+    .feature-val  { font-family: var(--mono); color: var(--text-1); font-weight: 600; }
+    .feature-age  { color: var(--text-3); font-size: 11px; }
+    .feature-table tr { transition: background 0.15s; }
+    .feature-table tr:hover td { background: rgba(255,255,255,0.02); }
+
+    #entity-empty {
+      text-align: center; color: var(--text-3);
+      font-size: 13px; padding: 24px 0;
+    }
+
+    /* Freshness panel */
+    .freshness-panel { padding: 18px 20px; }
+    .freshness-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.04);
+    }
+    .freshness-row:last-child { border-bottom: none; }
+    .freshness-name { font-family: var(--mono); font-size: 12px; color: #a5b4fc; }
+    .freshness-value {
+      font-family: var(--mono); font-size: 14px; font-weight: 600;
+      transition: color 0.3s;
+    }
+    .fresh { color: var(--emerald); }
+    .stale { color: var(--amber); }
+    .very-stale { color: var(--rose); }
+
+    /* ── Right column ──────────────────────────────────────────────────────── */
+    .right-col { display: flex; flex-direction: column; gap: 20px; }
+
+    /* Live feed */
+    .feed-wrapper {
+      padding: 18px 20px;
+      max-height: 480px;
+      display: flex; flex-direction: column;
+    }
+    #live-feed {
+      overflow-y: auto; flex: 1;
+      scrollbar-width: thin; scrollbar-color: var(--border) transparent;
+    }
+    .feed-item {
+      display: grid;
+      grid-template-columns: 160px 1fr auto;
+      gap: 12px;
+      align-items: center;
+      padding: 8px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.04);
+      animation: slide-in 0.3s ease;
+      font-size: 12px;
+    }
+    .feed-item:last-child { border-bottom: none; }
+    .feed-entity { font-family: var(--mono); color: var(--sky); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .feed-feature { font-family: var(--mono); color: #a5b4fc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .feed-val { font-family: var(--mono); color: var(--text-1); font-weight: 600; white-space: nowrap; }
+
+    .feed-new { animation: flash 0.6s ease; }
+
+    /* Watermark insight panel */
+    .wm-panel { padding: 18px 20px; }
+    .wm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 12px; }
+    .wm-item label { font-size: 11px; font-weight: 600; letter-spacing: 0.6px; text-transform: uppercase; color: var(--text-3); }
+    .wm-item .val { font-size: 22px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
+
+    /* ── Scrollbar ─────────────────────────────────────────────────────────── */
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+  </style>
+</head>
+<body>
+<div class="page">
+
+  <!-- Header -->
+  <header>
+    <div class="header-left">
+      <div class="logo-icon">⚡</div>
+      <div>
+        <h1>ML Feature Pipeline <span>/ Observability</span></h1>
+        <div style="font-size:12px;color:var(--text-3);margin-top:2px;">
+          Apache Kafka · Apache Flink · Real-Time Feature Store
+        </div>
+      </div>
+    </div>
+    <div class="header-right">
+      <div id="conn-status">
+        <div class="pulse-dot dead" id="conn-dot"></div>
+        <span id="conn-label">Connecting…</span>
+      </div>
+      <div class="badge badge-accent" id="job-badge">Flink: UNKNOWN</div>
+    </div>
+  </header>
+
+  <!-- Metrics strip -->
+  <div class="metrics-strip">
+    <div class="glass metric-card">
+      <div class="metric-label">Late Events Dropped</div>
+      <div class="metric-value" id="m-late">—</div>
+      <div class="metric-sub">Events past the 30s watermark window</div>
+    </div>
+    <div class="glass metric-card">
+      <div class="metric-label">Watermark Lag</div>
+      <div class="metric-value" id="m-wm-lag">—</div>
+      <div class="metric-sub">Wall-clock minus current Flink watermark</div>
+    </div>
+    <div class="glass metric-card">
+      <div class="metric-label">Total Features Stored</div>
+      <div class="metric-value highlight" id="m-total">0</div>
+      <div class="metric-sub">Unique entity × feature pairs</div>
+    </div>
+    <div class="glass metric-card">
+      <div class="metric-label">Last Feature Update</div>
+      <div class="metric-value" id="m-last" style="font-size:16px;padding-top:6px;">—</div>
+      <div class="metric-sub">UTC timestamp of latest write</div>
+    </div>
+  </div>
+
+  <!-- Main grid -->
+  <div class="main-grid">
+
+    <!-- Left column -->
+    <div class="left-col">
+
+      <!-- Entity viewer -->
+      <div class="glass" style="padding:20px;">
+        <div class="card-header">
+          <div class="card-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+            Entity Feature Viewer
+          </div>
+          <span class="badge badge-sky" id="entity-count-badge">0 features</span>
+        </div>
+
+        <div class="search-row">
+          <input
+            type="text"
+            id="entity-input"
+            placeholder="Enter user_id or content_id…"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button class="btn" id="search-btn" onclick="searchEntity()">Search</button>
+        </div>
+
+        <div id="entity-results">
+          <div id="entity-empty" style="display:block;">
+            Enter an entity ID to view its latest features.<br/>
+            <span style="color:var(--accent);font-family:var(--mono);font-size:12px;">
+              Try: binge_watcher_001 or content_001
+            </span>
+          </div>
+          <table class="feature-table" id="feature-table" style="display:none;">
+            <thead>
+              <tr>
+                <th>Feature</th>
+                <th>Value</th>
+                <th>Computed At (UTC)</th>
+              </tr>
+            </thead>
+            <tbody id="feature-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Feature freshness panel -->
+      <div class="glass freshness-panel">
+        <div class="card-header" style="margin-bottom:4px;">
+          <div class="card-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            Feature Freshness
+          </div>
+        </div>
+        <div id="freshness-rows">
+          <div class="freshness-row">
+            <span class="freshness-name">click_rate</span>
+            <span class="freshness-value" id="fresh-click-rate">—</span>
+          </div>
+          <div class="freshness-row">
+            <span class="freshness-name">avg_dwell_time</span>
+            <span class="freshness-value" id="fresh-avg-dwell">—</span>
+          </div>
+          <div class="freshness-row">
+            <span class="freshness-name">engagement_rate</span>
+            <span class="freshness-value" id="fresh-engagement-rate">—</span>
+          </div>
+          <div class="freshness-row">
+            <span class="freshness-name">category_affinity_*</span>
+            <span class="freshness-value" id="fresh-category">—</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Watermark insight -->
+      <div class="glass wm-panel">
+        <div class="card-title" style="margin-bottom:4px;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M2 12h20"/><path d="m8 8 4-4 4 4M8 16l4 4 4-4"/></svg>
+          Watermark Insight
+        </div>
+        <div class="wm-grid">
+          <div class="wm-item">
+            <label>Lag (seconds)</label>
+            <div class="val" id="wm-lag-val">—</div>
+          </div>
+          <div class="wm-item">
+            <label>Tolerance</label>
+            <div class="val" style="color:var(--accent);">30 s</div>
+          </div>
+          <div class="wm-item">
+            <label>Flink Job</label>
+            <div class="val" id="wm-job-val" style="font-size:14px;">—</div>
+          </div>
+          <div class="wm-item">
+            <label>Late Dropped</label>
+            <div class="val" id="wm-late-val" style="color:var(--rose);">—</div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- Right column -->
+    <div class="right-col">
+
+      <!-- Live feed -->
+      <div class="glass feed-wrapper">
+        <div class="card-header" style="margin-bottom:12px;">
+          <div class="card-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            Live Feature Feed
+          </div>
+          <span class="badge badge-green" id="feed-count-badge">0 updates</span>
+        </div>
+        <!-- Column headers -->
+        <div style="display:grid;grid-template-columns:160px 1fr auto;gap:12px;padding:0 0 8px;border-bottom:1px solid var(--border);margin-bottom:4px;">
+          <span style="font-size:11px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:var(--text-3);">Entity</span>
+          <span style="font-size:11px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:var(--text-3);">Feature</span>
+          <span style="font-size:11px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:var(--text-3);">Value</span>
+        </div>
+        <div id="live-feed"></div>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<script>
+  // ── State ─────────────────────────────────────────────────────────────────
+  let ws = null;
+  let features = {};      // entity_id → { feature_name → { feature_value, computed_at } }
+  let feedCount = 0;
+  let freshnessTimers = {}; // feature_name → last seen wall-clock ms
+  const MAX_FEED_ROWS = 100;
+
+  // ── WebSocket ──────────────────────────────────────────────────────────────
+  function connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${proto}://${location.host}/ws`);
+
+    ws.onopen = () => {
+      document.getElementById('conn-dot').classList.remove('dead');
+      document.getElementById('conn-label').textContent = 'Live';
+    };
+
+    ws.onclose = () => {
+      document.getElementById('conn-dot').classList.add('dead');
+      document.getElementById('conn-label').textContent = 'Reconnecting…';
+      setTimeout(connect, 3000);
+    };
+
+    ws.onerror = () => ws.close();
+
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === 'snapshot') handleSnapshot(msg);
+        else if (msg.type === 'feature_update') handleFeatureUpdate(msg);
+        else if (msg.type === 'metrics_update') handleMetricsUpdate(msg.metrics);
+      } catch(e) {}
+    };
+  }
+
+  function handleSnapshot(msg) {
+    features = msg.features || {};
+    handleMetricsUpdate(msg.metrics || {});
+    const feed = msg.feed || [];
+    const feedEl = document.getElementById('live-feed');
+    feedEl.innerHTML = '';
+    feed.forEach(item => prependFeedRow(item, false));
+    refreshEntityView();
+    updateFeedCountBadge();
+  }
+
+  function handleFeatureUpdate(msg) {
+    const { entity_id, feature_name, feature_value, computed_at } = msg;
+    if (!features[entity_id]) features[entity_id] = {};
+    features[entity_id][feature_name] = { feature_value, computed_at };
+
+    prependFeedRow({ entity_id, feature_name, feature_value, computed_at }, true);
+    feedCount++;
+    updateFeedCountBadge();
+
+    // Update freshness tracker
+    const normName = normFeatureName(feature_name);
+    if (normName) freshnessTimers[normName] = Date.now();
+
+    // If the entity is currently displayed, refresh the table
+    const inputEl = document.getElementById('entity-input');
+    if (inputEl && inputEl.value.trim() === entity_id) {
+      refreshEntityView();
+    }
+
+    // Metrics totals
+    const totalEl = document.getElementById('m-total');
+    if (msg.total_features !== undefined) {
+      animateNumber(totalEl, msg.total_features);
+    }
+    if (msg.received_at) {
+      document.getElementById('m-last').textContent = msg.received_at.replace('T',' ').replace('Z','');
+    }
+  }
+
+  function handleMetricsUpdate(m) {
+    if (!m) return;
+
+    const lateEl = document.getElementById('m-late');
+    if (m.late_events_dropped !== undefined) {
+      animateNumber(lateEl, m.late_events_dropped);
+      lateEl.className = 'metric-value ' + (m.late_events_dropped > 0 ? 'danger' : '');
+      document.getElementById('wm-late-val').textContent = m.late_events_dropped;
+    }
+
+    const wmEl = document.getElementById('m-wm-lag');
+    const wmLag = m.watermark_lag_seconds;
+    if (wmLag !== null && wmLag !== undefined) {
+      wmEl.textContent = wmLag + 's';
+      wmEl.className = 'metric-value ' + (wmLag > 60 ? 'warn' : '');
+      document.getElementById('wm-lag-val').textContent = wmLag + 's';
+    }
+
+    if (m.flink_job_status) {
+      const badge = document.getElementById('job-badge');
+      badge.textContent = 'Flink: ' + m.flink_job_status;
+      badge.className = 'badge ' + (m.flink_job_status === 'RUNNING' ? 'badge-green' : 'badge-amber');
+      document.getElementById('wm-job-val').textContent = m.flink_job_status;
+    }
+
+    if (m.total_features_stored !== undefined) {
+      animateNumber(document.getElementById('m-total'), m.total_features_stored);
+    }
+
+    if (m.last_feature_update) {
+      document.getElementById('m-last').textContent = m.last_feature_update.replace('T',' ').replace('Z','');
+    }
+  }
+
+  // ── Feed ──────────────────────────────────────────────────────────────────
+  function prependFeedRow(item, isNew) {
+    const feedEl = document.getElementById('live-feed');
+    const row = document.createElement('div');
+    row.className = 'feed-item' + (isNew ? ' feed-new' : '');
+
+    const valNum = typeof item.feature_value === 'number'
+      ? item.feature_value.toFixed(4)
+      : String(item.feature_value);
+
+    row.innerHTML = `
+      <span class="feed-entity" title="${item.entity_id}">${item.entity_id}</span>
+      <span class="feed-feature" title="${item.feature_name}">${item.feature_name}</span>
+      <span class="feed-val">${valNum}</span>
+    `;
+    feedEl.insertBefore(row, feedEl.firstChild);
+
+    // Trim old rows
+    while (feedEl.children.length > MAX_FEED_ROWS) {
+      feedEl.removeChild(feedEl.lastChild);
+    }
+  }
+
+  function updateFeedCountBadge() {
+    document.getElementById('feed-count-badge').textContent =
+      feedCount.toLocaleString() + ' updates';
+  }
+
+  // ── Entity search ─────────────────────────────────────────────────────────
+  function searchEntity() {
+    refreshEntityView();
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('entity-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') searchEntity();
+    });
+  });
+
+  function refreshEntityView() {
+    const entityId = document.getElementById('entity-input').value.trim();
+    const emptyEl = document.getElementById('entity-empty');
+    const tableEl = document.getElementById('feature-table');
+    const tbody   = document.getElementById('feature-tbody');
+    const badge   = document.getElementById('entity-count-badge');
+
+    if (!entityId) {
+      emptyEl.style.display = 'block';
+      tableEl.style.display = 'none';
+      badge.textContent = '0 features';
+      return;
+    }
+
+    const entityFeatures = features[entityId] || {};
+    const featureNames = Object.keys(entityFeatures).sort();
+
+    if (featureNames.length === 0) {
+      emptyEl.style.display = 'block';
+      emptyEl.innerHTML = `No features found for <code style="color:var(--accent);font-family:var(--mono);">${entityId}</code>.<br/>
+        <span style="color:var(--text-3);font-size:12px;">Features appear after the first Flink window fires (~1 min with 60x acceleration).</span>`;
+      tableEl.style.display = 'none';
+      badge.textContent = '0 features';
+      return;
+    }
+
+    emptyEl.style.display = 'none';
+    tableEl.style.display = 'table';
+    badge.textContent = featureNames.length + ' features';
+
+    // Rebuild rows preserving existing DOM if possible
+    const existingRows = {};
+    [...tbody.querySelectorAll('tr[data-feature]')].forEach(tr => {
+      existingRows[tr.dataset.feature] = tr;
+    });
+
+    tbody.innerHTML = '';
+    featureNames.forEach(fname => {
+      const rec = entityFeatures[fname];
+      const valNum = typeof rec.feature_value === 'number'
+        ? rec.feature_value.toFixed(6)
+        : String(rec.feature_value);
+      const ts = (rec.computed_at || '').replace('T', ' ').replace('Z', '');
+
+      const tr = document.createElement('tr');
+      tr.dataset.feature = fname;
+      tr.innerHTML = `
+        <td><span class="feature-name">${fname}</span></td>
+        <td><span class="feature-val">${valNum}</span></td>
+        <td><span class="feature-age">${ts}</span></td>
+      `;
+      tbody.appendChild(tr);
+    });
+  }
+
+  // ── Freshness ticker ──────────────────────────────────────────────────────
+  function normFeatureName(name) {
+    if (name === 'click_rate') return 'click_rate';
+    if (name === 'avg_dwell_time') return 'avg_dwell_time';
+    if (name === 'engagement_rate') return 'engagement_rate';
+    if (name.startsWith('category_affinity_')) return 'category_affinity';
+    return null;
+  }
+
+  function formatAge(ms) {
+    const s = Math.round(ms / 1000);
+    if (s < 60)  return s + 's ago';
+    if (s < 3600) return Math.floor(s/60) + 'm ' + (s%60) + 's ago';
+    return Math.floor(s/3600) + 'h ago';
+  }
+
+  function freshnessClass(ms) {
+    const s = ms / 1000;
+    if (s < 120) return 'fresh';
+    if (s < 300) return 'stale';
+    return 'very-stale';
+  }
+
+  function tickFreshness() {
+    const map = {
+      'click_rate':        document.getElementById('fresh-click-rate'),
+      'avg_dwell_time':    document.getElementById('fresh-avg-dwell'),
+      'engagement_rate':   document.getElementById('fresh-engagement-rate'),
+      'category_affinity': document.getElementById('fresh-category'),
+    };
+    const now = Date.now();
+    for (const [key, el] of Object.entries(map)) {
+      if (!el) continue;
+      const lastSeen = freshnessTimers[key];
+      if (!lastSeen) { el.textContent = 'waiting…'; el.className = 'freshness-value'; continue; }
+      const age = now - lastSeen;
+      el.textContent = formatAge(age);
+      el.className = 'freshness-value ' + freshnessClass(age);
+    }
+  }
+
+  // ── Number animation ──────────────────────────────────────────────────────
+  function animateNumber(el, target) {
+    el.textContent = target.toLocaleString();
+    el.style.animation = 'none';
+    void el.offsetWidth;
+    el.style.animation = 'count-up 0.3s ease';
+  }
+
+  // ── Poll /api/metrics for freshness data every 2s ─────────────────────────
+  async function pollFreshness() {
+    try {
+      const resp = await fetch('/api/metrics');
+      const data = await resp.json();
+      // Update freshness from API (covers the case where WS isn't delivering feature_name)
+      const featureKeys = ['click_rate', 'avg_dwell_time', 'engagement_rate', 'category_affinity'];
+      featureKeys.forEach(k => {
+        const apiKey = k + '_freshness_seconds';
+        if (data[apiKey] !== undefined && data[apiKey] !== null) {
+          // Only update if not already tracked locally
+          if (!freshnessTimers[k]) {
+            freshnessTimers[k] = Date.now() - data[apiKey] * 1000;
+          }
+        }
+      });
+    } catch(e) {}
+  }
+
+  // ── Boot ──────────────────────────────────────────────────────────────────
+  connect();
+  setInterval(tickFreshness, 1000);
+  setInterval(pollFreshness, 2000);
+</script>
+</body>
+</html>
